@@ -46,11 +46,11 @@
 #define SEQ_SETTLE_RPS        0.05f
 #define SEQ_DWELL_MS          2000   /* hold each settled target this long */
 #define SEQ_TIMEOUT_EXTRA_MS  6000   /* loaded moves can be slow */
-#define SEQ_STEPS             5
+#define SEQ_STEPS             3
 /* level pose read from I2 with the arm hand-set, new motor + load (was 117 on the old motor) */
 #define HOME_ANGLE_DEG        122.1f
-/* HOME -> up -> HOME -> down -> HOME; then hold HOME. Endpoints are HOME +-90 = vertical. */
-static const float seq_target_deg[SEQ_STEPS] = { 122.1f, 212.1f, 122.1f, 32.1f, 122.1f };
+/* HOME -> up -> HOME; then hold HOME. The up endpoint is HOME + 90 = vertical. */
+static const float seq_target_deg[SEQ_STEPS] = { 122.1f, 212.1f, 122.1f };
 
 /* ============== telemetry (reference main loop cadence) ============== */
 #define TELEMETRY_MS          10
