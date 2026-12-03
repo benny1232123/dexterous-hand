@@ -28,6 +28,3 @@ void KeyTask_Entry(void const * argument)
     }
     /* USER CODE END KeyTask_Entry */
 }
-
-
-

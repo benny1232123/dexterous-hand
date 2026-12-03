@@ -10,7 +10,7 @@
 #define T_CTRL_S              0.001f     /* TIM1 update, 1 kHz, matches reference */
 
 /* ============ speed loop (loaded bench tuning) ============ */
-#define KP_OMEGA              3000.0f
+#define KP_OMEGA              1000.0f
 #define KI_OMEGA              3.0f
 #define KD_OMEGA              0.3f
 #define OMEGA_INTEG_LIMIT     200.0f
@@ -23,29 +23,34 @@
 #define KD_ANGLE              0.0f
 #define ANGLE_INTEG_LIMIT     0.0f
 #define ANGLE_OUT_LIMIT_RPS   0.3f      /* slower first loaded test */
-#define ANGLE_DEADBAND_DEG    0.5f
+#define ANGLE_DEADBAND_DEG    0.1f      /* small deadband: keep holding torque */
 #define ANGLE_DAMPING         0.5f      /* velocity feedback for damping */
 #define SPEED_SLEW_RPS_PER_S  3.0f      /* limit speed-command slope */
 #define FRICTION_FF_RAMP_RPS  0.1f      /* fade feedforward near zero speed */
+#define FF_ERROR_GATE_DEG     2.0f      /* feedforward only during a move */
 
 /* ===================== protections (design doc) ===================== */
 #define CUR_LIMIT_MA          2000.0f
-#define CUR_SLEW_MA_PER_S     10000.0f  /* 10 A/s: soften motor inrush */
+#define CUR_SLEW_MA_PER_S     200000.0f /* 200 A/s: 2000 mA in 10 ms, transparent at 5 Hz */
 #define ANGLE_LIMIT_DEG       180.0f
 #define STALL_TIME_MS         1000
 #define STALL_SPEED_RPS       0.03f    /* loaded slow motion is still motion */
+#define STALL_ARM_DEG         5.0f     /* ignore holding torque near target */
 #define TEMP_LIMIT_C          80
 #define FB_TIMEOUT_MS         500
 
 /* ============== angle rotation test sequence ============== */
 #define SEQ_MIN_STEP_MS       1000
 #define SEQ_STEP_MARGIN_MS    400    /* settle margin on top of travel time */
-#define SEQ_SETTLE_DEG        1.0f   /* advance when this close and slow */
+#define SEQ_SETTLE_DEG        2.0f   /* loaded holding error is ~1-2 deg */
 #define SEQ_SETTLE_RPS        0.05f
 #define SEQ_DWELL_MS          2000   /* hold each settled target this long */
 #define SEQ_TIMEOUT_EXTRA_MS  6000   /* loaded moves can be slow */
-#define SEQ_STEPS             3
-static const float seq_target_deg[SEQ_STEPS] = { 90.0f, -90.0f, 0.0f };
+#define SEQ_STEPS             5
+/* level pose read from I2 with the arm hand-set, new motor + load (was 117 on the old motor) */
+#define HOME_ANGLE_DEG        122.1f
+/* HOME -> up -> HOME -> down -> HOME; then hold HOME. Endpoints are HOME +-90 = vertical. */
+static const float seq_target_deg[SEQ_STEPS] = { 122.1f, 212.1f, 122.1f, 32.1f, 122.1f };
 
 /* ============== telemetry (reference main loop cadence) ============== */
 #define TELEMETRY_MS          10
@@ -79,6 +84,8 @@ static float    speed_cmd_slew = 0.0f;
 static uint8_t  seq_settled    = 0;
 static uint32_t seq_settle_ms  = 0;
 static float    cmd_ma_slew    = 0.0f;
+static float    seq_base_deg   = 0.0f;   /* fixed horizontal home angle */
+static uint8_t  hold_mode      = 0;      /* stay at HOME after the sequence */
 
 static float abss(float v)
 {
@@ -92,11 +99,12 @@ static float clampf(float v, float lim)
     return v;
 }
 
-/* forbid driving past the +-180 deg mechanical limit */
-static float limit_angle_command(float angle_deg, float cmd)
+/* forbid driving more than +-180 deg away from the test start angle */
+static float limit_angle_command(float angle_deg, float base_deg, float cmd)
 {
-    if (angle_deg >=  ANGLE_LIMIT_DEG && cmd > 0.0f) return 0.0f;
-    if (angle_deg <= -ANGLE_LIMIT_DEG && cmd < 0.0f) return 0.0f;
+    float rel = angle_deg - base_deg;
+    if (rel >=  ANGLE_LIMIT_DEG && cmd > 0.0f) return 0.0f;
+    if (rel <= -ANGLE_LIMIT_DEG && cmd < 0.0f) return 0.0f;
     return cmd;
 }
 
@@ -130,6 +138,34 @@ static void gripper_controllers_reset(void)
     PID_SetTarget(&pid_angle, target_angle_deg);
 }
 
+/* start / stop the test sequence (called from the TIM1 ISR) */
+static void gripper_start_sequence(uint32_t now)
+{
+    st               = ST_RUN;
+    seq_idx          = 0;
+    st_tick          = now;
+    seq_base_deg     = HOME_ANGLE_DEG;
+    hold_mode        = 0;
+    target_angle_deg = seq_target_deg[0];
+    seq_step_ms      = seq_step_duration(gm6020.angle_unwrap, target_angle_deg);
+    speed_cmd_slew   = 0.0f;
+    seq_settled      = 0;
+    seq_settle_ms    = now;
+    cmd_ma_slew      = 0.0f;
+    gripper_controllers_reset();
+}
+
+static void gripper_stop_sequence(void)
+{
+    st               = ST_IDLE;
+    cmd_ma           = 0.0f;
+    target_omega_rps = 0.0f;
+    stall_active     = 0;
+    speed_cmd_slew   = 0.0f;
+    cmd_ma_slew      = 0.0f;
+    hold_mode        = 0;
+}
+
 /* outer angle loop -> inner speed loop -> current (reference omiga_loopControl) */
 static void gripper_loop_control(void)
 {
@@ -157,7 +193,7 @@ static void gripper_loop_control(void)
     else
         speed_cmd_slew = speed_cmd;
 
-    speed_cmd = limit_angle_command(angle_deg, speed_cmd_slew);
+    speed_cmd = limit_angle_command(angle_deg, seq_base_deg, speed_cmd_slew);
     target_omega_rps = speed_cmd;
     PID_SetTarget(&pid_omega, speed_cmd);
 
@@ -168,6 +204,10 @@ static void gripper_loop_control(void)
     mag = abss(speed_cmd);
     if (mag < FRICTION_FF_RAMP_RPS)
         ff *= mag / FRICTION_FF_RAMP_RPS;
+
+    /* feedforward is for breakaway, not for holding at the target */
+    if (abss(target_angle_deg - angle_deg) < FF_ERROR_GATE_DEG)
+        ff = 0.0f;
 
     if (speed_cmd > 0.0f)
         cur += ff;
@@ -192,33 +232,14 @@ void GripperControl_OnTimer(void)
 {
     uint32_t now = HAL_GetTick();
 
-    /* ---- key press -> start angle rotation test sequence ---- */
+    /* ---- key press -> start / stop ---- */
     if (start_req)
     {
         start_req = 0;
-        if (st == ST_RUN)
-        {
-            /* key press during a run = immediate stop */
-            st               = ST_IDLE;
-            cmd_ma           = 0.0f;
-            target_omega_rps = 0.0f;
-            stall_active     = 0;
-            speed_cmd_slew   = 0.0f;
-            cmd_ma_slew      = 0.0f;
-        }
+        if ((st == ST_RUN) || (st == ST_FAULT))
+            gripper_stop_sequence();
         else if ((st == ST_IDLE) || (st == ST_STALL))
-        {
-            st               = ST_RUN;
-            seq_idx          = 0;
-            st_tick          = now;
-            target_angle_deg = seq_target_deg[0];
-            seq_step_ms      = seq_step_duration(gm6020.angle_unwrap, target_angle_deg);
-            speed_cmd_slew   = 0.0f;
-            seq_settled      = 0;
-            seq_settle_ms    = now;
-            cmd_ma_slew      = 0.0f;
-            gripper_controllers_reset();
-        }
+            gripper_start_sequence(now);
     }
 
     /* ---- communication watchdog: guards an active run, never starts one ---- */
@@ -241,7 +262,9 @@ void GripperControl_OnTimer(void)
     if (st == ST_RUN)
     {
         /* ---- stall detection: commanded to rotate, but not rotating ---- */
-        if ((abss(target_omega_rps) > STALL_SPEED_RPS) && (abss(gm6020.speed_rps) < STALL_SPEED_RPS))
+        if ((abss(target_angle_deg - gm6020.angle_unwrap) > STALL_ARM_DEG) &&
+            (abss(target_omega_rps) > STALL_SPEED_RPS) &&
+            (abss(gm6020.speed_rps) < STALL_SPEED_RPS))
         {
             if (!stall_active)
             {
@@ -284,14 +307,19 @@ void GripperControl_OnTimer(void)
                     seq_settled = 0;
                 }
 
-                if (dwell_done || ((now - st_tick) >= (seq_step_ms + SEQ_DWELL_MS + SEQ_TIMEOUT_EXTRA_MS)))
+                if (hold_mode)
+                {
+                    /* keep holding HOME; no further sequencing */
+                }
+                else if (dwell_done || ((now - st_tick) >= (seq_step_ms + SEQ_DWELL_MS + SEQ_TIMEOUT_EXTRA_MS)))
                 {
                     seq_idx++;
                     seq_settled = 0;
                     if (seq_idx >= SEQ_STEPS)
                     {
-                        st     = ST_IDLE;
-                        cmd_ma = 0.0f;
+                        hold_mode        = 1;
+                        target_angle_deg = HOME_ANGLE_DEG;
+                        PID_SetTarget(&pid_angle, target_angle_deg);
                     }
                     else
                     {
@@ -356,13 +384,15 @@ void GripperTask_Entry(void const *argument)
         {
             last_tx = now;
 
-            /* ---- VOFA+: state / target angle / angle / target speed / speed / current ---- */
+            /* ---- VOFA+: state / target angle / angle / target speed / speed / cmd mA / measured mA / fb age ms ---- */
             vofa_send_data(0, (float)st);
             vofa_send_data(1, target_angle_deg);
             vofa_send_data(2, gm6020.angle_unwrap);
             vofa_send_data(3, target_omega_rps);
             vofa_send_data(4, gm6020.speed_rps);
             vofa_send_data(5, cmd_ma);
+            vofa_send_data(6, gm6020.current_ma);
+            vofa_send_data(7, (float)(HAL_GetTick() - gm6020.last_rx_ms));
             vofa_sendframetail();
         }
     }
