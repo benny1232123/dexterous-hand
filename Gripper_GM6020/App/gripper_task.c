@@ -49,8 +49,9 @@
 #define SEQ_STEPS             3
 /* level pose read from I2 with the arm hand-set, new motor + load (was 117 on the old motor) */
 #define HOME_ANGLE_DEG        122.1f
+#define VERT_ANGLE_DEG        212.1f   /* HOME + 90, the pose the long press holds */
 /* HOME -> up -> HOME; then hold HOME. The up endpoint is HOME + 90 = vertical. */
-static const float seq_target_deg[SEQ_STEPS] = { 122.1f, 212.1f, 122.1f };
+static const float seq_target_deg[SEQ_STEPS] = { HOME_ANGLE_DEG, VERT_ANGLE_DEG, HOME_ANGLE_DEG };
 
 /* ============== telemetry (reference main loop cadence) ============== */
 #define TELEMETRY_MS          10
@@ -71,7 +72,6 @@ static PID          pid_omega;
 static volatile GrpState_t st               = ST_IDLE;
 static volatile uint32_t   st_tick          = 0;
 static volatile uint8_t    seq_idx          = 0;
-static volatile uint8_t    start_req        = 0;
 static volatile float      target_angle_deg = 0.0f;
 static volatile float      target_omega_rps = 0.0f;
 static volatile float      cmd_ma           = 0.0f;
@@ -85,7 +85,7 @@ static uint8_t  seq_settled    = 0;
 static uint32_t seq_settle_ms  = 0;
 static float    cmd_ma_slew    = 0.0f;
 static float    seq_base_deg   = 0.0f;   /* fixed horizontal home angle */
-static uint8_t  hold_mode      = 0;      /* stay at HOME after the sequence */
+static uint8_t  hold_mode      = 0;      /* 0 = sequence, 1 = hold HOME, 2 = hold VERT, 3 = return HOME then release */
 
 static float abss(float v)
 {
@@ -166,6 +166,21 @@ static void gripper_stop_sequence(void)
     hold_mode        = 0;
 }
 
+/* park at a pose without running the sequence: hold_mode 1 = HOME, 2 = VERT */
+static void gripper_enter_hold(uint32_t now, float target_deg, uint8_t mode)
+{
+    st               = ST_RUN;
+    st_tick          = now;
+    seq_base_deg     = HOME_ANGLE_DEG;
+    hold_mode        = mode;
+    target_angle_deg = target_deg;
+    seq_step_ms      = seq_step_duration(gm6020.angle_unwrap, target_deg);
+    speed_cmd_slew   = 0.0f;
+    seq_settled      = 0;
+    seq_settle_ms    = now;
+    gripper_controllers_reset();
+}
+
 /* outer angle loop -> inner speed loop -> current (reference omiga_loopControl) */
 static void gripper_loop_control(void)
 {
@@ -232,14 +247,31 @@ void GripperControl_OnTimer(void)
 {
     uint32_t now = HAL_GetTick();
 
-    /* ---- key press -> start / stop ---- */
-    if (start_req)
+    /* ---- key: short = run / stop (and back to HOME while holding vertical),
+       long = hold the vertical pose ---- */
     {
-        start_req = 0;
-        if ((st == ST_RUN) || (st == ST_FAULT))
-            gripper_stop_sequence();
-        else if ((st == ST_IDLE) || (st == ST_STALL))
-            gripper_start_sequence(now);
+        uint8_t key_ev = BSP_UserKey_TakeEvent();
+
+        if (key_ev == KEY_EVT_LONG)
+        {
+            if (st == ST_FAULT)              /* commanding without feedback is pointless */
+                gripper_stop_sequence();
+            else if ((st == ST_RUN) && (hold_mode == 2))
+                gripper_enter_hold(now, HOME_ANGLE_DEG, 3);   /* back to HOME, then release */
+            else if ((st == ST_RUN) && (hold_mode == 3))
+                gripper_stop_sequence();                      /* already returning: release now */
+            else
+                gripper_enter_hold(now, VERT_ANGLE_DEG, 2);
+        }
+        else if (key_ev == KEY_EVT_SHORT)
+        {
+            if ((st == ST_RUN) && (hold_mode == 2))
+                gripper_enter_hold(now, HOME_ANGLE_DEG, 1);
+            else if ((st == ST_RUN) || (st == ST_FAULT))
+                gripper_stop_sequence();
+            else if ((st == ST_IDLE) || (st == ST_STALL))
+                gripper_start_sequence(now);
+        }
     }
 
     /* ---- communication watchdog: guards an active run, never starts one ---- */
@@ -307,9 +339,16 @@ void GripperControl_OnTimer(void)
                     seq_settled = 0;
                 }
 
-                if (hold_mode)
+                if (hold_mode == 3)
                 {
-                    /* keep holding HOME; no further sequencing */
+                    /* returning to HOME for a release: cut torque once it settles,
+                       or once the arrival budget is spent */
+                    if (at_target || ((now - st_tick) >= (seq_step_ms + SEQ_DWELL_MS)))
+                        gripper_stop_sequence();
+                }
+                else if (hold_mode)
+                {
+                    /* park and keep holding */
                 }
                 else if (dwell_done || ((now - st_tick) >= (seq_step_ms + SEQ_DWELL_MS + SEQ_TIMEOUT_EXTRA_MS)))
                 {
@@ -348,7 +387,6 @@ void GripperControl_OnTimer(void)
 void GripperTask_Entry(void const *argument)
 {
     uint32_t last_tx;
-    uint32_t last_key_count;
 
     (void)argument;
 
@@ -362,22 +400,12 @@ void GripperTask_Entry(void const *argument)
     HAL_TIM_Base_Start_IT(&htim1);
 
     last_tx = HAL_GetTick();
-    last_key_count = BSP_UserKey_PressCount();
 
     for (;;)
     {
         uint32_t now;
-        uint32_t key_count;
 
         osDelay(1);
-
-        /* KeyTask is the single debouncer; consume its press counter */
-        key_count = BSP_UserKey_PressCount();
-        if (key_count != last_key_count)
-        {
-            last_key_count = key_count;
-            start_req = 1;
-        }
 
         now = HAL_GetTick();
         if ((now - last_tx) >= TELEMETRY_MS)

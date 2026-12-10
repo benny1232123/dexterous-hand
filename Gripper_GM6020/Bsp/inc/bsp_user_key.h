@@ -4,15 +4,19 @@
 #include "gpio.h"
 
 #define BUTTON_NOT_PRESSED      0
-#define BUTTON_PRESSED          1
+#define KEY_EVT_SHORT           1
+#define KEY_EVT_LONG            2
+
+#define KEY_LONG_PRESS_MS       1000
 
 typedef enum
 {
     NO_DETECT,
     DETECTING,
-    DETECTED
+    DETECTED,
+    LONG_FIRED
 }KeyState;
 
-int8_t BSP_UserKey_Detect(void);
-uint32_t BSP_UserKey_PressCount(void);
+int8_t  BSP_UserKey_Detect(void);
+uint8_t BSP_UserKey_TakeEvent(void);
 #endif

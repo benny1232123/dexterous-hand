@@ -19,7 +19,7 @@ void KeyTask_Entry(void const * argument)
     /* Infinite loop */
     for(;;)
     {
-        if (BSP_UserKey_Detect() == BUTTON_PRESSED)
+        if (BSP_UserKey_Detect() != BUTTON_NOT_PRESSED)
         {
             BSP_Buzzer_Toggle();
         }
