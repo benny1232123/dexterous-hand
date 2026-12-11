@@ -22,6 +22,7 @@
 #include "usbd_cdc_if.h"
 
 /* USER CODE BEGIN INCLUDE */
+#include "gripper_task.h"
 
 /* USER CODE END INCLUDE */
 
@@ -264,6 +265,13 @@ static int8_t CDC_Control_HS(uint8_t cmd, uint8_t* pbuf, uint16_t length)
 static int8_t CDC_Receive_HS(uint8_t* Buf, uint32_t *Len)
 {
   /* USER CODE BEGIN 11 */
+  uint32_t i;
+
+  for (i = 0; i < *Len; i++)
+  {
+      if (Buf[i] == 'L') GripperJog_Command(-1);
+      else if (Buf[i] == 'R') GripperJog_Command(+1);
+  }
   USBD_CDC_SetRxBuffer(&hUsbDeviceHS, &Buf[0]);
   USBD_CDC_ReceivePacket(&hUsbDeviceHS);
   return (USBD_OK);

@@ -47,11 +47,18 @@
 #define SEQ_DWELL_MS          2000   /* hold each settled target this long */
 #define SEQ_TIMEOUT_EXTRA_MS  6000   /* loaded moves can be slow */
 #define SEQ_STEPS             3
-/* level pose read from I2 with the arm hand-set, new motor + load (was 117 on the old motor) */
-#define HOME_ANGLE_DEG        122.1f
-#define VERT_ANGLE_DEG        212.1f   /* HOME + 90, the pose the long press holds */
+/* Both poses are independent constants. HOME 121.00 (a phone level read 0 at 116.98,
+   then nudged up by eye), VERT 212.96 (hand-set vertical that looks straight). They are
+   97 deg apart, not 90, so never derive one from the other. */
+#define HOME_ANGLE_DEG        116.00f
+#define VERT_ANGLE_DEG        212.96f
 /* HOME -> up -> HOME; then hold HOME. The up endpoint is HOME + 90 = vertical. */
 static const float seq_target_deg[SEQ_STEPS] = { HOME_ANGLE_DEG, VERT_ANGLE_DEG, HOME_ANGLE_DEG };
+
+/* ============== emergency jog over USB CDC ============== */
+#define JOG_RATE_DEG_PER_S    25.0f
+#define JOG_TIMEOUT_MS        150
+#define JOG_LIMIT_DEG         170.0f   /* inside the +-180 veto */
 
 /* ============== telemetry (reference main loop cadence) ============== */
 #define TELEMETRY_MS          10
@@ -86,6 +93,11 @@ static uint32_t seq_settle_ms  = 0;
 static float    cmd_ma_slew    = 0.0f;
 static float    seq_base_deg   = 0.0f;   /* fixed horizontal home angle */
 static uint8_t  hold_mode      = 0;      /* 0 = sequence, 1 = hold HOME, 2 = hold VERT, 3 = return HOME then release */
+
+/* written by the USB interrupt, consumed by the TIM1 ISR */
+static volatile int8_t   jog_dir    = 0;
+static volatile uint32_t jog_tick   = 0;
+static uint8_t           jog_active = 0;
 
 static float abss(float v)
 {
@@ -242,15 +254,24 @@ static void gripper_loop_control(void)
     cmd_ma = cmd_ma_slew;
 }
 
-/* 1 kHz control step, called from HAL_TIM_PeriodElapsedCallback(TIM1) */
-void GripperControl_OnTimer(void)
+/* Called from the USB interrupt for every received 'L' / 'R' byte. */
+void GripperJog_Command(int8_t dir)
 {
+    jog_dir  = dir;
+    jog_tick = HAL_GetTick();
+}
+
+/* 1 kHz control step, called from HAL_TIM_PeriodElapsedCallback(TIM1) */
+void GripperControl_OnTimer(void){
     uint32_t now = HAL_GetTick();
 
     /* ---- key: short = run / stop (and back to HOME while holding vertical),
        long = hold the vertical pose ---- */
     {
         uint8_t key_ev = BSP_UserKey_TakeEvent();
+
+        if (key_ev != BUTTON_NOT_PRESSED)
+            jog_dir = 0;                     /* a key press wins over an active jog */
 
         if (key_ev == KEY_EVT_LONG)
         {
@@ -272,6 +293,31 @@ void GripperControl_OnTimer(void)
             else if ((st == ST_IDLE) || (st == ST_STALL))
                 gripper_start_sequence(now);
         }
+    }
+
+    /* ---- emergency jog: the host streams 'L' / 'R' while an arrow key is held ---- */
+    if ((jog_dir != 0) && ((now - jog_tick) < JOG_TIMEOUT_MS) &&
+        (st != ST_FAULT) && GM6020_IsOnline(FB_TIMEOUT_MS))
+    {
+        if (!jog_active)
+        {
+            /* take over from wherever the arm is, so there is no jump */
+            gripper_enter_hold(now, gm6020.angle_unwrap, 1);
+            jog_active = 1;
+        }
+        else if (st == ST_RUN)
+        {
+            float t = target_angle_deg + (float)jog_dir * JOG_RATE_DEG_PER_S * T_CTRL_S;
+
+            if (t > HOME_ANGLE_DEG + JOG_LIMIT_DEG) t = HOME_ANGLE_DEG + JOG_LIMIT_DEG;
+            if (t < HOME_ANGLE_DEG - JOG_LIMIT_DEG) t = HOME_ANGLE_DEG - JOG_LIMIT_DEG;
+            target_angle_deg = t;
+            PID_SetTarget(&pid_angle, t);
+        }
+    }
+    else
+    {
+        jog_active = 0;                      /* stream stopped: park on the last target */
     }
 
     /* ---- communication watchdog: guards an active run, never starts one ---- */
