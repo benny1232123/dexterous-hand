@@ -25,6 +25,9 @@
 *.scvd
 *.bak
 
+# ---- Keil build logs dropped inside MDK-ARM (e.g. build_log.txt) ----
+**/MDK-ARM/build_log.txt
+
 # ---- misc ----
 *.log
 **/.vscode/
